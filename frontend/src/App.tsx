@@ -120,10 +120,38 @@ function getGuestId() {
   return id;
 }
 
-function apiFetch(path: string, init: RequestInit = {}) {
+let guestSessionPromise: Promise<void> | null = null;
+
+async function ensureGuestSession() {
+  if (localStorage.getItem('meowlog-guest-token')) return;
+  if (guestSessionPromise) return guestSessionPromise;
+  guestSessionPromise = (async () => {
+    const legacyId = getGuestId();
+    let response = await fetch('/api/session/guest', { method: 'POST', headers: { 'X-Guest-Id': legacyId } });
+    if (!response.ok) response = await fetch('/api/session/guest', { method: 'POST' });
+    if (!response.ok) throw new Error('暂时无法创建游客会话');
+    const data = await response.json();
+    localStorage.setItem('meowlog-guest-id', data.guest_id);
+    localStorage.setItem('meowlog-guest-token', data.guest_token);
+  })();
+  try { await guestSessionPromise; }
+  finally { guestSessionPromise = null; }
+}
+
+async function apiFetch(path: string, init: RequestInit = {}) {
+  await ensureGuestSession();
   const headers = new Headers(init.headers);
   headers.set('X-Guest-Id', getGuestId());
-  return fetch(path, { ...init, headers });
+  headers.set('X-Guest-Token', localStorage.getItem('meowlog-guest-token') || '');
+  let response = await fetch(path, { ...init, headers });
+  if (response.status === 401) {
+    localStorage.removeItem('meowlog-guest-token');
+    await ensureGuestSession();
+    headers.set('X-Guest-Id', getGuestId());
+    headers.set('X-Guest-Token', localStorage.getItem('meowlog-guest-token') || '');
+    response = await fetch(path, { ...init, headers });
+  }
+  return response;
 }
 
 function Meter({ icon, label, value, color }: { icon: string; label: string; value: number; color: string }) {
@@ -205,7 +233,7 @@ export default function App() {
     const isMockOnboard = window.location.search.includes('onboard=1');
     apiFetch('/api/cat/status' + (isMockOnboard ? '?onboard=1' : '')).then(r => r.json()).then(data => {
       if (data.has_cat && !isMockOnboard) { setCat(data.cat); loadDaily(); }
-    }).finally(() => setLoading(false));
+    }).catch(() => {}).finally(() => setLoading(false));
   }, []);
 
   useEffect(() => { endRef.current?.scrollIntoView({ behavior: 'smooth' }); }, [messages, thinking]);
@@ -382,7 +410,7 @@ export default function App() {
       if (res.ok) {
         setCat(data.cat); setCurrentAdventure(null);
         sensoryFeedback('reward');
-        notify(`探险归来 · 叶子币 +${data.adventure.reward_coins}`);
+        notify(data.ai_degraded ? '探险归来 · AI 暂时不可用，已保存本地手帐' : `探险归来 · 叶子币 +${data.adventure.reward_coins}`);
         setAdventureHistory(items => [data.adventure, ...items]);
       }
     } finally { setAdventureBusy(false); }
@@ -409,9 +437,11 @@ export default function App() {
     try {
       const res = await apiFetch('/api/chat', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ message: text }) });
       const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || '聊天暂时不可用，请稍后再试');
       setMessages(m => [...m, { role: 'cat', content: data.reply || '刚刚走神去追光点了，你可以再说一次吗？' }]);
+      if (data.ai_degraded) notify('AI 暂时不可用，已启用本地陪伴回复');
       loadDaily();
-    } catch { setMessages(m => [...m, { role: 'cat', content: '网络像毛线团一样缠住了，等我挠开它再聊。' }]); }
+    } catch (error) { setMessages(m => [...m, { role: 'cat', content: error instanceof Error ? error.message : '网络像毛线团一样缠住了，等我挠开它再聊。' }]); }
     finally { setThinking(false); }
   }
 
@@ -559,7 +589,7 @@ export default function App() {
     {chatOpen && <div className="chat-overlay"><section className="chat-panel">
       <header><button onClick={()=>setChatOpen(false)}>⌄</button><div className="chat-cat-face">•ᴗ•</div><div><b>{cat.name}</b><small><i />正在听你说</small></div><button className="memory-button" onClick={openMemories}>回忆</button></header>
       <div className="chat-list"><div className="day-pill">今天</div>{messages.length===0&&<div className="bubble cat">{greeting}</div>}{messages.map((m,i)=><div key={i} className={`bubble ${m.role}`}>{m.content}</div>)}{thinking&&<div className="bubble cat typing"><i/><i/><i/></div>}<div ref={endRef}/></div>
-      <form onSubmit={chat} className="composer"><button type="button">＋</button><input value={input} onChange={e=>setInput(e.target.value)} placeholder="今天发生了什么？"/><button className="send">↑</button></form>
+      <form onSubmit={chat} className="composer"><button type="button">＋</button><input value={input} maxLength={2000} onChange={e=>setInput(e.target.value)} placeholder="今天发生了什么？"/><button className="send">↑</button></form>
     </section>{memoryOpen && <section className="memory-shelf">
       <header><div><small>LONG-TERM MEMORY</small><h3>{cat.name}记住的事</h3></div><button onClick={()=>setMemoryOpen(false)}>×</button></header>
       <p className="memory-note">这些记忆会帮助它更懂你。你可以随时删除不想保留的内容。</p>

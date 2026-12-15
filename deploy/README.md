@@ -61,7 +61,36 @@ LLM_MODEL=deepseek-chat
 LLM_API_KEY=sk-xxx
 ```
 
-## 五、日常维护
+## 五、公开测试安全设置
+
+生产环境请生成独立的游客签名密钥并启用签名验证：
+
+```bash
+cd /opt/meowlog
+printf 'GUEST_TOKEN_SECRET=%s\n' "$(openssl rand -hex 32)" >> .env
+printf 'GUEST_REQUIRE_SIGNED=true\n' >> .env
+docker compose up -d --force-recreate app
+```
+
+已有猫咪的旧游客 ID 会在下次打开页面时平滑换取签名令牌。不要泄露 `.env`，默认聊天限流为每游客每天 60 次、每 IP 每天 120 次，可在 `.env` 中调整。
+
+## 六、数据库备份
+
+仓库提供 `deploy/backup.sh` 和 systemd timer 示例。安装后每天自动备份 Docker 内的 PostgreSQL，默认保留 7 天：
+
+```bash
+cd /opt/meowlog
+chmod 700 deploy/backup.sh
+cp deploy/meowlog-backup.service /etc/systemd/system/
+cp deploy/meowlog-backup.timer /etc/systemd/system/
+systemctl daemon-reload
+systemctl enable --now meowlog-backup.timer
+systemctl start meowlog-backup.service
+```
+
+本地备份不能防止整台服务器丢失，正式运营还应定期复制到另一台机器或对象存储，并进行恢复演练。
+
+## 七、日常维护
 
 ```bash
 cd /opt/meowlog
@@ -70,6 +99,6 @@ docker compose up -d --build  # 重启并更新
 docker compose logs -f app    # 查看日志
 ```
 
-## 六、（可选）绑定域名 + HTTPS
+## 八、（可选）绑定域名 + HTTPS
 
 有域名的话，可以用 Caddy 或 Nginx 反代到本机 8000 端口，并自动申请免费 HTTPS 证书。这一步可以让部署体验更专业，需要时再单独配置。

@@ -1,10 +1,17 @@
 """MeowLog public backend — FastAPI + PostgreSQL + OpenAI-compatible LLM."""
 from __future__ import annotations
 
+import asyncio
+import base64
+import hashlib
+import hmac
 import json
+import logging
 import os
 import random
 import re
+import secrets
+import time
 from contextvars import ContextVar
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -24,6 +31,81 @@ INDEX_HTML = FRONTEND_DIST / "index.html"
 
 
 GUEST_ID: ContextVar[str | None] = ContextVar("guest_id", default=None)
+GUEST_TOKEN: ContextVar[str | None] = ContextVar("guest_token", default=None)
+REQUEST_IP: ContextVar[str | None] = ContextVar("request_ip", default=None)
+logger = logging.getLogger("meowlog")
+
+
+class LLMProviderError(RuntimeError):
+    """Provider failure that can safely be handled by a local fallback."""
+
+
+class DailyRateLimiter:
+    """Single-process counters for the current one-worker public-beta deployment."""
+
+    def __init__(self) -> None:
+        self._entries: dict[tuple[str, str, date], int] = {}
+        self._lock = asyncio.Lock()
+
+    async def check(self, action: str, identity: str, limit: int) -> None:
+        today = date.today()
+        key = (action, identity, today)
+        async with self._lock:
+            count = self._entries.get(key, 0)
+            if count >= limit:
+                raise HTTPException(status_code=429, detail="今天的使用次数已达上限，明天再来吧")
+            self._entries[key] = count + 1
+            if len(self._entries) > 5000:
+                self._entries = {k: v for k, v in self._entries.items() if k[2] == today}
+
+
+_rate_limiter = DailyRateLimiter()
+_llm_semaphore = asyncio.Semaphore(int(os.getenv("LLM_MAX_CONCURRENT", "3")))
+
+
+async def _check_rate_limit(action: str, user_id: str) -> None:
+    limits = {
+        "chat": ("CHAT_DAILY_LIMIT", "CHAT_IP_DAILY_LIMIT", 60, 120),
+        "adventure": ("ADVENTURE_DAILY_LIMIT", "ADVENTURE_IP_DAILY_LIMIT", 20, 40),
+        "adopt": ("ADOPT_DAILY_LIMIT", "ADOPT_IP_DAILY_LIMIT", 10, 20),
+    }
+    user_env, ip_env, user_default, ip_default = limits[action]
+    await _rate_limiter.check(action, user_id, int(os.getenv(user_env, str(user_default))))
+    await _rate_limiter.check(action + "_ip", REQUEST_IP.get() or "unknown", int(os.getenv(ip_env, str(ip_default))))
+
+
+def _guest_secret() -> str:
+    secret = os.getenv("GUEST_TOKEN_SECRET", "")
+    if not secret and os.getenv("GUEST_REQUIRE_SIGNED", "false").lower() == "true":
+        raise HTTPException(status_code=503, detail="GUEST_TOKEN_SECRET is not configured")
+    return secret or "meowlog-local-development-secret"
+
+
+def _b64encode(value: bytes) -> str:
+    return base64.urlsafe_b64encode(value).rstrip(b"=").decode()
+
+
+def _issue_guest_token(guest_id: str) -> tuple[str, int]:
+    ttl = int(os.getenv("GUEST_TOKEN_TTL_SECONDS", "7776000"))
+    payload = _b64encode(json.dumps({"sub": guest_id, "exp": int(time.time()) + ttl}, separators=(",", ":")).encode())
+    signature = _b64encode(hmac.new(_guest_secret().encode(), payload.encode(), hashlib.sha256).digest())
+    return payload + "." + signature, ttl
+
+
+def _verify_guest_token(token: str) -> str:
+    try:
+        payload, signature = token.split(".", 1)
+        expected = _b64encode(hmac.new(_guest_secret().encode(), payload.encode(), hashlib.sha256).digest())
+        if not hmac.compare_digest(signature, expected):
+            raise ValueError("bad signature")
+        padding = "=" * (-len(payload) % 4)
+        data = json.loads(base64.urlsafe_b64decode(payload + padding))
+        guest_id = data["sub"]
+        if int(data["exp"]) < int(time.time()) or not re.fullmatch(r"[A-Za-z0-9_-]{8,64}", guest_id):
+            raise ValueError("expired or invalid token")
+        return guest_id
+    except Exception:
+        raise HTTPException(status_code=401, detail="游客凭证已失效，请重新获取")
 
 
 def _get_db_conn() -> psycopg.Connection:
@@ -34,7 +116,7 @@ def _get_db_conn() -> psycopg.Connection:
 
 
 async def _llm_chat(messages: list[dict], max_tokens: int = 800) -> str:
-    """Call any OpenAI-compatible provider; fall back to local demo replies."""
+    """Call an OpenAI-compatible provider with bounded retries and no secret logging."""
     api_key = os.getenv("LLM_API_KEY", "")
     if not api_key:
         user_text = next((m["content"] for m in reversed(messages) if m["role"] == "user"), "")
@@ -43,20 +125,57 @@ async def _llm_chat(messages: list[dict], max_tokens: int = 800) -> str:
         return "（歪头看着你）我记住啦。要不要再摸摸我的头？"
     base_url = os.getenv("LLM_BASE_URL", "https://api.openai.com/v1").rstrip("/")
     model = os.getenv("LLM_MODEL", "gpt-4o-mini")
-    async with httpx.AsyncClient(timeout=60) as client:
-        response = await client.post(
-            f"{base_url}/chat/completions",
-            headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-            json={"model": model, "messages": messages, "max_tokens": max_tokens},
-        )
-    if response.is_error:
-        raise HTTPException(status_code=502, detail="LLM provider request failed")
-    data = response.json()
-    return data["choices"][0]["message"]["content"]
+    attempts = min(3, max(1, int(os.getenv("LLM_MAX_ATTEMPTS", "2"))))
+    acquired = False
+    try:
+        try:
+            await asyncio.wait_for(_llm_semaphore.acquire(), timeout=5)
+            acquired = True
+        except asyncio.TimeoutError:
+            raise LLMProviderError("LLM concurrency limit reached")
+        async with httpx.AsyncClient(timeout=httpx.Timeout(45, connect=10)) as client:
+            for attempt in range(attempts):
+                try:
+                    response = await client.post(
+                        f"{base_url}/chat/completions",
+                        headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+                        json={"model": model, "messages": messages, "max_tokens": max_tokens},
+                    )
+                    if response.is_error:
+                        logger.warning("LLM provider HTTP %s (attempt %s)", response.status_code, attempt + 1)
+                        retryable = response.status_code in {408, 409, 429} or response.status_code >= 500
+                        if retryable and attempt + 1 < attempts:
+                            await asyncio.sleep(0.4 * (attempt + 1))
+                            continue
+                        raise LLMProviderError("LLM provider returned an error")
+                    data = response.json()
+                    content = data["choices"][0]["message"]["content"]
+                    if not isinstance(content, str) or not content.strip():
+                        raise LLMProviderError("LLM provider returned an empty response")
+                    return content
+                except (httpx.TimeoutException, httpx.NetworkError) as exc:
+                    logger.warning("LLM network error %s (attempt %s)", type(exc).__name__, attempt + 1)
+                    if attempt + 1 < attempts:
+                        await asyncio.sleep(0.4 * (attempt + 1))
+                        continue
+                    raise LLMProviderError("LLM network request failed") from exc
+                except (ValueError, KeyError, IndexError, TypeError) as exc:
+                    logger.warning("LLM response parsing error %s", type(exc).__name__)
+                    raise LLMProviderError("LLM response was invalid") from exc
+    finally:
+        if acquired:
+            _llm_semaphore.release()
+    raise LLMProviderError("LLM request failed")
 
 
 def _require_user() -> dict:
-    guest_id = GUEST_ID.get()
+    token = GUEST_TOKEN.get()
+    if token:
+        guest_id = _verify_guest_token(token)
+    else:
+        if os.getenv("GUEST_REQUIRE_SIGNED", "false").lower() == "true":
+            raise HTTPException(status_code=401, detail="请先获取签名游客凭证")
+        guest_id = GUEST_ID.get()
     if not guest_id or not re.fullmatch(r"[A-Za-z0-9_-]{8,64}", guest_id):
         raise HTTPException(status_code=401, detail="Missing or invalid X-Guest-Id")
     return {"userId": f"guest:{guest_id}", "username": "旅行者", "email": None}
@@ -66,26 +185,28 @@ def _require_user() -> dict:
 # DTOs
 # ---------------------------------------------------------------------------
 NonBlankStr = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+ShortStr = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=40)]
+ChatMessage = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2000)]
 
 class AdoptIn(BaseModel):
-    name: NonBlankStr
-    persona_tag: NonBlankStr
+    name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=20)]
+    persona_tag: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=30)]
 
 class InteractIn(BaseModel):
-    action_type: str # 'feed', 'pet'
+    action_type: ShortStr # 'feed', 'pet'
 
 class ChatIn(BaseModel):
-    message: NonBlankStr
+    message: ChatMessage
 
 class OutfitIn(BaseModel):
-    outfit: str
-    slot: str
+    outfit: ShortStr
+    slot: ShortStr
 
 class TaskClaimIn(BaseModel):
-    task_id: str
+    task_id: ShortStr
 
 class ShopBuyIn(BaseModel):
-    item_id: str
+    item_id: ShortStr
 
 DAILY_TASKS = [
     {"id": "feed", "title": "早餐小鱼干", "target": 1, "reward": 8, "icon": "🐟"},
@@ -127,18 +248,55 @@ SECURITY_CSP = "default-src 'self'; img-src 'self' data: https:; style-src 'self
 
 @app.middleware("http")
 async def request_context(request, call_next):
-    token = GUEST_ID.set(request.headers.get("X-Guest-Id"))
+    try:
+        content_length = int(request.headers.get("content-length", "0"))
+    except ValueError:
+        content_length = 0
+    if content_length > 65536:
+        return JSONResponse({"detail": "请求内容过大"}, status_code=413)
+    legacy_token = GUEST_ID.set(request.headers.get("X-Guest-Id"))
+    signed_token = GUEST_TOKEN.set(request.headers.get("X-Guest-Token"))
+    if os.getenv("TRUST_PROXY_HEADERS", "false").lower() == "true" and request.headers.get("X-Forwarded-For"):
+        client_ip = request.headers["X-Forwarded-For"].split(",")[0].strip()
+    else:
+        client_ip = request.client.host if request.client else "unknown"
+    ip_token = REQUEST_IP.set(client_ip)
     try:
         response = await call_next(request)
         response.headers["content-security-policy"] = SECURITY_CSP
         response.headers["x-content-type-options"] = "nosniff"
+        response.headers["referrer-policy"] = "same-origin"
         return response
     finally:
-        GUEST_ID.reset(token)
+        GUEST_ID.reset(legacy_token)
+        GUEST_TOKEN.reset(signed_token)
+        REQUEST_IP.reset(ip_token)
+
+
+@app.exception_handler(psycopg.Error)
+async def database_error_handler(request, exc):
+    logger.error("Database request failed: %s %s", type(exc).__name__, request.url.path)
+    return JSONResponse({"detail": "数据服务暂时不可用，请稍后重试"}, status_code=503)
+
 
 @app.get("/health")
 def health() -> dict:
     return {"ok": True}
+
+
+@app.post("/api/session/guest")
+def create_guest_session():
+    legacy_id = GUEST_ID.get() or ""
+    legacy_valid = bool(re.fullmatch(r"[A-Za-z0-9_-]{8,64}", legacy_id))
+    require_signed = os.getenv("GUEST_REQUIRE_SIGNED", "false").lower() == "true"
+    guest_id = legacy_id if legacy_valid else secrets.token_hex(16)
+    if require_signed and legacy_valid:
+        with _get_db_conn() as conn:
+            existing = conn.execute("SELECT id FROM cats WHERE owner_id=%s LIMIT 1", (f"guest:{legacy_id}",)).fetchone()
+        if not existing:
+            guest_id = secrets.token_hex(16)
+    token, ttl = _issue_guest_token(guest_id)
+    return {"guest_id": guest_id, "guest_token": token, "expires_in": ttl}
 
 @app.get("/api/whoami")
 def whoami():
@@ -189,8 +347,9 @@ def get_cat_status():
     return {"has_cat": True, "cat": cat}
 
 @app.post("/api/cat/adopt")
-def adopt_cat(body: AdoptIn):
+async def adopt_cat(body: AdoptIn):
     user = _require_user()
+    await _check_rate_limit("adopt", user["userId"])
     with _get_db_conn() as conn:
         # 检查是否已领养
         existing = conn.execute("SELECT id FROM cats WHERE owner_id = %s", (user["userId"],)).fetchone()
@@ -455,6 +614,7 @@ def start_adventure():
 @app.post("/api/adventures/claim")
 async def claim_adventure():
     user = _require_user()
+    await _check_rate_limit("adventure", user["userId"])
     with _get_db_conn() as conn:
         cat = conn.execute("SELECT * FROM cats WHERE owner_id=%s", (user["userId"],)).fetchone()
         adventure = conn.execute(
@@ -471,7 +631,17 @@ async def claim_adventure():
         f"带回了{adventure['reward_name']}。请写一段80到120字、温暖俏皮的第一人称探险手帐，"
         "包含一个意外小插曲和一句想给主人说的话，不要使用标题。"
     )
-    story = await _llm_chat([{"role": "user", "content": prompt}], max_tokens=240)
+    ai_degraded = False
+    try:
+        story = await _llm_chat([{"role": "user", "content": prompt}], max_tokens=240)
+    except LLMProviderError:
+        logger.warning("Adventure story used local fallback")
+        ai_degraded = True
+        story = (
+            f"我从{adventure['destination']}回来啦！路上差点被一片叶子带错方向，"
+            f"幸好跟着熟悉的气味找到了{adventure['reward_name']}。我把它装在小包里护了一路，"
+            "连尾巴都累得垂下来了。不过想到你收到礼物时的样子，我又忍不住开心。下次也给我留一点窗边的故事吧。"
+        )
     with _get_db_conn() as conn:
         completed = conn.execute(
             "UPDATE adventures SET status='completed',story=%s,completed_at=NOW() WHERE id=%s RETURNING *",
@@ -483,7 +653,7 @@ async def claim_adventure():
             (adventure["reward_coins"], cat["id"]),
         ).fetchone()
         conn.commit()
-    return {"adventure": completed, "cat": updated_cat}
+    return {"adventure": completed, "cat": updated_cat, "ai_degraded": ai_degraded}
 
 def _bigrams(text: str) -> set[str]:
     compact = re.sub(r"\s+", "", text.lower())
@@ -499,14 +669,18 @@ def _select_relevant_memories(rows: list[dict], query: str, limit: int = 4) -> l
     return sorted(rows, key=score, reverse=True)[:limit]
 
 
+def _local_memory(message: str) -> dict:
+    emotion = next((x for x in ("难过", "委屈", "生气", "压力", "开心") if x in message), None)
+    memory_type = "preference" if any(x in message for x in ("喜欢", "讨厌")) else "emotion" if emotion else "event"
+    return {"memory_type": memory_type, "content": message[:180], "emotion": emotion, "importance": 3, "entities": {}}
+
+
 async def _extract_memory(message: str) -> dict | None:
     triggers = ("我喜欢", "我不喜欢", "我讨厌", "我叫", "明天", "以后", "目标", "面试", "考试", "难过", "委屈", "生气", "压力", "开心")
     if not any(word in message for word in triggers):
         return None
     if not os.getenv("LLM_API_KEY"):
-        emotion = next((x for x in ("难过", "委屈", "生气", "压力", "开心") if x in message), None)
-        memory_type = "preference" if any(x in message for x in ("喜欢", "讨厌")) else "emotion" if emotion else "event"
-        return {"memory_type": memory_type, "content": message[:180], "emotion": emotion, "importance": 3, "entities": {}}
+        return _local_memory(message)
     extraction_prompt = (
         "从用户消息中提取一条值得长期记住的信息，只返回JSON，不要Markdown。"
         "字段：memory_type(preference/event/emotion/goal)、content(第三人称简洁事实)、"
@@ -547,6 +721,7 @@ def delete_memory(memory_id: int):
 @app.post("/api/chat")
 async def chat_with_cat(body: ChatIn):
     user = _require_user()
+    await _check_rate_limit("chat", user["userId"])
     with _get_db_conn() as conn:
         cat = conn.execute("SELECT * FROM cats WHERE owner_id=%s", (user["userId"],)).fetchone()
         if not cat:
@@ -578,8 +753,22 @@ async def chat_with_cat(body: ChatIn):
 你和主人的亲密度是{cat['affection_level']}/100。与当前话题相关的长期记忆：{memory_text}。
 自然地使用相关记忆，但不要说“数据库”或“我检索到”。回复简短、温暖、符合猫咪身份，允许加入动作描写。
 """
-    reply = await _llm_chat([{"role": "system", "content": system_prompt}, {"role": "user", "content": body.message}])
-    extracted = await _extract_memory(body.message)
+    ai_degraded = False
+    try:
+        reply = await _llm_chat([{"role": "system", "content": system_prompt}, {"role": "user", "content": body.message}])
+    except LLMProviderError:
+        logger.warning("Chat reply used local fallback")
+        ai_degraded = True
+        if any(word in body.message for word in ("累", "难过", "委屈", "压力")):
+            reply = "（轻轻把爪子搭在你手上）AI 邮差暂时迷路了，但我还在这儿。今天辛苦啦，你慢慢说，我会听着。"
+        else:
+            reply = "（歪头蹭蹭你的手）AI 邮差暂时迷路了，不过我还在这儿陪你。要不要再摸摸我的头？"
+    try:
+        extracted = await _extract_memory(body.message)
+    except LLMProviderError:
+        logger.warning("Memory extraction used local fallback")
+        triggers = ("我喜欢", "我不喜欢", "我讨厌", "我叫", "明天", "以后", "目标", "面试", "考试", "难过", "委屈", "生气", "压力", "开心")
+        extracted = _local_memory(body.message) if any(word in body.message for word in triggers) else None
     with _get_db_conn() as conn:
         if extracted:
             conn.execute(
@@ -596,7 +785,7 @@ async def chat_with_cat(body: ChatIn):
             (user["userId"], cat["id"], reply),
         )
         conn.commit()
-    return {"reply": reply, "memory_created": bool(extracted), "memories_used": len(relevant)}
+    return {"reply": reply, "memory_created": bool(extracted), "memories_used": len(relevant), "ai_degraded": ai_degraded}
 
 
 # ── 静态前端托管 ─────────────────────────────────────────────────────────────

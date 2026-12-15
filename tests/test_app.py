@@ -2,6 +2,7 @@ from uuid import uuid4
 
 from fastapi.testclient import TestClient
 
+import backend.app as backend_app
 from backend.app import app, _select_relevant_memories
 
 client = TestClient(app)
@@ -91,3 +92,43 @@ def test_demo_chat_extracts_memory():
     assert response.json()["memory_created"] is True
     memories = client.get("/api/memories", headers=headers).json()["memories"]
     assert len(memories) == 1
+
+
+def test_signed_guest_session_migrates_existing_cat(monkeypatch):
+    headers = guest_headers()
+    client.post("/api/cat/adopt", headers=headers, json={"name": "迁移猫", "persona_tag": "黏人甜心"})
+    monkeypatch.setenv("GUEST_TOKEN_SECRET", "test-secret")
+    monkeypatch.setenv("GUEST_REQUIRE_SIGNED", "true")
+    session = client.post("/api/session/guest", headers=headers)
+    assert session.status_code == 200
+    data = session.json()
+    assert data["guest_id"] == headers["X-Guest-Id"]
+    assert client.get("/api/cat/status", headers=headers).status_code == 401
+    signed_headers = {"X-Guest-Token": data["guest_token"]}
+    assert client.get("/api/cat/status", headers=signed_headers).json()["cat"]["name"] == "迁移猫"
+    assert client.get("/api/cat/status", headers={"X-Guest-Token": "invalid.token"}).status_code == 401
+
+
+def test_llm_failure_still_returns_chat_and_memory(monkeypatch):
+    async def fail_llm(*args, **kwargs):
+        raise backend_app.LLMProviderError("test outage")
+
+    monkeypatch.setenv("LLM_API_KEY", "test-key")
+    monkeypatch.setattr(backend_app, "_llm_chat", fail_llm)
+    headers = guest_headers()
+    client.post("/api/cat/adopt", headers=headers, json={"name": "坚强猫", "persona_tag": "护短大佬猫"})
+    response = client.post("/api/chat", headers=headers, json={"message": "我今天有点压力"})
+    assert response.status_code == 200
+    assert response.json()["ai_degraded"] is True
+    assert response.json()["memory_created"] is True
+    assert "AI 邮差" in response.json()["reply"]
+
+
+def test_chat_length_and_daily_limit(monkeypatch):
+    monkeypatch.setenv("CHAT_DAILY_LIMIT", "1")
+    headers = guest_headers()
+    client.post("/api/cat/adopt", headers=headers, json={"name": "限量猫", "persona_tag": "哲学发呆猫"})
+    assert client.post("/api/chat", headers=headers, json={"message": "x" * 2001}).status_code == 422
+    assert client.post("/api/chat", headers=headers, json={"message": "你好"}).status_code == 200
+    limited = client.post("/api/chat", headers=headers, json={"message": "再说一句"})
+    assert limited.status_code == 429

@@ -1,0 +1,8 @@
+[Unit]
+Description=Backup MeowLog PostgreSQL database
+
+[Service]
+Type=oneshot
+ExecStart=/opt/meowlog/deploy/backup.sh
+User=root
+Group=root

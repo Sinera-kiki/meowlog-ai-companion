@@ -9,7 +9,7 @@
 [![PostgreSQL](https://img.shields.io/badge/PostgreSQL-16-4169E1?logo=postgresql&logoColor=white)](https://www.postgresql.org/)
 [![Docker](https://img.shields.io/badge/Docker-Compose-2496ED?logo=docker&logoColor=white)](https://www.docker.com/)
 
-**[🎮 在线体验游戏 (Live Game)](http://154.8.153.135:8000)** · **[📖 产品设计复盘](docs/PRODUCT_CASE_STUDY.md)** · **[🏗️ 架构与时序设计](docs/ARCHITECTURE.md)** · **[🎮 数值与玩法设计](docs/GAME_DESIGN.md)**
+**[🎮 在线体验游戏 (Live Game)](http://123.57.40.224:8000)** · **[📖 产品设计复盘](docs/PRODUCT_CASE_STUDY.md)** · **[🏗️ 架构与时序设计](docs/ARCHITECTURE.md)** · **[🎮 数值与玩法设计](docs/GAME_DESIGN.md)**
 
 ---
 
@@ -113,7 +113,7 @@ flowchart TB
     subgraph Client["前端 (React 18 + TypeScript + Vite)"]
         UI[场景渲染 · 绘本领养 · 双槽衣橱 · 手帐 · 聊天]
         Sensory[Web Audio 音效 & Vibration 触觉反馈]
-        Guest[Guest UUID 游客会话隔离]
+        Guest[Guest UUID + HMAC 签名游客会话]
     end
 
     subgraph Server["后端与业务逻辑 (FastAPI)"]
@@ -160,8 +160,14 @@ flowchart TB
 
 ### 3. 可靠性设计：确定性降级机制保障可用性
 - **实现**：在未配置 API Key 或外部接口异常时，系统自动切换至内置的确定性规则逻辑，确保领养、换装、任务与探险等核心流程正常运行。
+- **公开测试加固**：模型调用支持有限重试、并发上限和脱敏错误日志；聊天、记忆提取与探险手帐均有本地降级，不再因供应商异常直接返回 502。
 
-### 4. 移动端体验：独立分层容器解决定位与滑动异常
+### 4. 游客会话与滥用防护
+- 使用 HMAC 签名游客令牌，已有猫咪的旧游客 ID 可平滑迁移，新游客由服务器签发 ID。
+- 聊天、探险领取和领养接口支持按游客与 IP 的每日限流，聊天消息限制为 2000 字。
+- 限流为单进程内存计数，适合当前单实例公开测试；多实例生产环境应改用 Redis 和正式账号体系。
+
+### 5. 移动端体验：独立分层容器解决定位与滑动异常
 - **实现**：采用 Flex 弹性分层布局，顶部导航固定吸顶，中间主体区域独立滚动并隐藏滚动条，底部菜单与浮层抽屉精准贴底，避免了 H5 页面中常见的定位漂移问题。
 
 ---

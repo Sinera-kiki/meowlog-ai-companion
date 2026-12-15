@@ -55,9 +55,32 @@ if [ -n "${LLM_API_KEY:-}" ]; then
   sed -i "s|^LLM_API_KEY=.*|LLM_API_KEY=${LLM_API_KEY}|" .env
   sed -i "s|^LLM_BASE_URL=.*|LLM_BASE_URL=${LLM_BASE_URL:-https://api.openai.com/v1}|" .env
 fi
+if ! grep -q '^GUEST_TOKEN_SECRET=' .env || grep -q '^GUEST_TOKEN_SECRET=\(replace-with-a-long-random-secret\)\?$' .env; then
+  GUEST_SECRET=$(openssl rand -hex 32)
+  if grep -q '^GUEST_TOKEN_SECRET=' .env; then
+    sed -i "s|^GUEST_TOKEN_SECRET=.*|GUEST_TOKEN_SECRET=${GUEST_SECRET}|" .env
+  else
+    printf 'GUEST_TOKEN_SECRET=%s\n' "$GUEST_SECRET" >> .env
+  fi
+fi
+if grep -q '^GUEST_REQUIRE_SIGNED=' .env; then
+  sed -i 's|^GUEST_REQUIRE_SIGNED=.*|GUEST_REQUIRE_SIGNED=true|' .env
+else
+  printf 'GUEST_REQUIRE_SIGNED=true\n' >> .env
+fi
+chmod 600 .env
 
 echo "==> [5/6] 构建并启动"
 docker compose up -d --build
+
+if command -v systemctl >/dev/null 2>&1; then
+  chmod 700 deploy/backup.sh
+  cp deploy/meowlog-backup.service /etc/systemd/system/
+  cp deploy/meowlog-backup.timer /etc/systemd/system/
+  systemctl daemon-reload
+  systemctl enable --now meowlog-backup.timer
+  systemctl start meowlog-backup.service || true
+fi
 
 echo "==> [6/6] 检查服务状态"
 docker compose ps
